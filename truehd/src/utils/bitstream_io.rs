@@ -103,10 +103,10 @@ pub(crate) fn huffman_table_of(huff_type: usize) -> Option<&'static HuffmanTable
 /// that the read after it waits for, not this one: a run of Huffman codes, each
 /// placing the next, goes about twice as fast.
 ///
-/// A read is two steps. [`load`](Self::load) fetches the refill, and fails near
-/// the end of the data, where the caller goes back to the reader. The caller
-/// then takes what it wants from the top of [`bits`](Self::bits), of which at
-/// least 33 are stream bits, and [`consume`](Self::consume)s at most 31 of them.
+/// When [`load`](Self::load) succeeds, at least 33 bits of [`bits`](Self::bits)
+/// are stream bits. Take up to 31 with [`consume`](Self::consume). After the
+/// last refill, a short code may still fit. Use it only if
+/// [`consume_buffered`](Self::consume_buffered) accepts its entire length.
 #[derive(Clone)]
 pub(crate) struct BitWindow<'a> {
     data: &'a [u8],
@@ -147,6 +147,17 @@ impl BitWindow<'_> {
         self.byte += ((63 - self.count) >> 3) as usize;
         self.bits = refilled << n;
         self.count = (self.count | 56) - n;
+    }
+
+    /// Keep a bit so the cursor remains distinct from an unopened window.
+    #[inline(always)]
+    pub(crate) fn consume_buffered(&mut self, n: u32) -> bool {
+        if n >= self.count {
+            return false;
+        }
+        self.bits <<= n;
+        self.count -= n;
+        true
     }
 
     /// The next `n` bits, at most 31, or `None` near the end of the data.
@@ -565,6 +576,21 @@ mod tests {
             0
         ]
     );
+
+    #[test]
+    fn buffered_reads_preserve_the_position_at_the_last_bit() {
+        let mut reader = SliceBitReader::from_slice(&[0x55; 8]);
+        reader.skip_n(3).unwrap();
+        let mut window = reader.window();
+        assert!(window.load().is_none());
+        assert!(window.consume_buffered(31));
+        assert!(window.consume_buffered(21));
+        assert!(!window.consume_buffered(1));
+        reader.resume(&window);
+        assert_eq!(reader.position().unwrap(), 55);
+        assert_eq!(reader.get_n::<u16>(9).unwrap(), 0x155);
+        assert!(!reader.window().consume_buffered(0));
+    }
 
     /// A window reads the bits the reader reads, whatever the widths and wherever
     /// it opens, and hands the reader back the position it reached.
