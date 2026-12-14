@@ -19,7 +19,7 @@ use anyhow::{Result, anyhow};
 use log::trace;
 
 use crate::log_or_err;
-use crate::process::parse::ParserState;
+use crate::process::parse::{ParserState, ResidualPolicy};
 use crate::structs::block::Block;
 use crate::structs::sync::{MAJOR_SYNC_FBA, MAJOR_SYNC_FBB};
 use crate::utils::bitstream_io::BsIoSliceReader;
@@ -150,7 +150,7 @@ impl SubstreamSegment {
     pub fn read(state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<Self> {
         let mut ss = Self::default();
 
-        ss.read_into(state, reader)?;
+        ss.read_into(state, reader, &mut ResidualPolicy::default())?;
         Ok(ss)
     }
 
@@ -168,6 +168,7 @@ impl SubstreamSegment {
         &mut self,
         state: &mut ParserState,
         reader: &mut BsIoSliceReader,
+        policy: &mut ResidualPolicy,
     ) -> Result<()> {
         // No start-alignment check: everything between the access unit start and the
         // first segment is a whole number of 16-bit words (the 32-bit header, a major
@@ -206,7 +207,7 @@ impl SubstreamSegment {
             } else {
                 ss.block[block_count].reset();
             }
-            ss.block[block_count].read_into(state, reader)?;
+            ss.block[block_count].read_into(state, reader, policy)?;
             block_count += 1;
             decoded += state.substream_state()?.restart.block_size;
             last_block_in_segment = reader.get()?;

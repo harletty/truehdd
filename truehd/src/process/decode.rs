@@ -127,6 +127,13 @@ impl Decoder {
         self.state.fail_level = level;
     }
 
+    /// Pair with the parser's `set_tolerant_residuals` for playback.
+    /// The extra bit applies only to the input of an inactive second
+    /// filter. Reconstructed samples still have to fit in 24 bits.
+    pub fn set_tolerant_residuals(&mut self, enabled: bool) {
+        self.state.tolerant_residuals = enabled;
+    }
+
     /// Resets stream state after a fatal decode failure.
     ///
     /// After a decode error, internal DSP state (filter memory, matrix
@@ -141,6 +148,7 @@ impl Decoder {
     pub fn reset_for_next_major_sync(&mut self) {
         self.state = DecoderState {
             fail_level: self.state.fail_level,
+            tolerant_residuals: self.state.tolerant_residuals,
             ..Default::default()
         };
     }
@@ -356,6 +364,7 @@ pub struct DecoderState {
     pub fail_level: log::Level,
 
     pub valid: bool,
+    tolerant_residuals: bool,
     pub counter: usize,
     pub has_valid_branch: bool,
     pub has_invalid_branch: bool,
@@ -399,6 +408,7 @@ impl Default for DecoderState {
         Self {
             fail_level: log::Level::Error,
             valid: false,
+            tolerant_residuals: false,
             counter: 0,
             has_valid_branch: false,
             has_invalid_branch: false,
@@ -634,6 +644,23 @@ impl DecoderState {
             let rows = &mut ss_state.rematrix_buffer[decoded_sample_len..][..block_size];
             let wide = restart_sync_word == 0x31EC;
 
+            let tolerant = self.tolerant_residuals
+                && self.fail_level == log::Level::Error
+                && self.substreams == 1
+                && current_substream_index == 0
+                && restart_sync_word == 0x31ea
+                && min_chan == 0
+                && max_chan <= 1
+                && max_matrix_chan <= 1;
+            // Filter B may have been carried over from an earlier block.
+            // A zero Q from a null FIR tap must never scale an active IIR.
+            if tolerant {
+                for chi in min_chan..=max_chan {
+                    if order[0][chi] != 0 && coeff_q[0][chi] == 0 && order[1][chi] != 0 {
+                        bail!(crate::utils::errors::FilterError::InvalidCoeffQ(0));
+                    }
+                }
+            }
             let filter = |chi: usize| {
                 // Zero past each filter's order (an order of zero leaves stale
                 // coefficients behind), so both can run at their full fixed length.
@@ -654,6 +681,7 @@ impl DecoderState {
                     fir,
                     iir,
                     orders: (order[0][chi], order[1][chi]),
+                    allow_extra_bit: tolerant && quantiser_step_size[chi] == 0,
                     shift: coeff_q[0][chi],
                     mask: !((1 << quantiser_step_size[chi]) - 1),
                 }
@@ -1015,6 +1043,7 @@ struct Recorrelator {
     iir: [i32; 4],
     /// How many coefficients each filter has. Those past them are zero.
     orders: (usize, usize),
+    allow_extra_bit: bool,
     shift: i32,
     mask: i64,
 }
@@ -1104,7 +1133,12 @@ fn recorrelate_at<const FIR: usize, const IIR: usize>(
             bail!(DecodeError::RecorrelatorNegativeSaturation(fir_state));
         }
 
-        if !(min_val..max_val).contains(&iir_state) {
+        if !(min_val..max_val).contains(&iir_state)
+            && !(IIR == 0
+                && filter.allow_extra_bit
+                && iir_state == audio_data
+                && (-(1 << 24)..1 << 24).contains(&iir_state))
+        {
             if wide {
                 bail!(DecodeError::FilterBInputTooWide32(iir_state));
             } else {
@@ -2103,6 +2137,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extra_residual_bit_never_widens_reconstructed_audio_or_active_iir() {
+        let run = |tolerant, second, pred, residual| {
+            let filter = Recorrelator {
+                orders: (1, second),
+                fir: [256, 0, 0, 0, 0, 0, 0, 0],
+                shift: 8,
+                mask: -1,
+                allow_extra_bit: tolerant,
+                ..Default::default()
+            };
+            let mut fir = [pred; 8];
+            let mut iir = [0; 8];
+            let mut rows = [[0; 16]];
+            recorrelate(
+                &filter,
+                [&mut fir, &mut iir],
+                &[[residual; 16]],
+                &mut rows,
+                0,
+                false,
+            )?;
+            Ok::<_, anyhow::Error>((rows[0][0], iir[0]))
+        };
+        for (pred, residual, expected) in [
+            (-1, 1 << 23, (1 << 23) - 1),
+            (1, -(1 << 23) - 1, -(1 << 23)),
+        ] {
+            assert_eq!(run(true, 0, pred, residual).unwrap(), (expected, residual));
+            assert!(run(false, 0, pred, residual).is_err());
+            assert!(run(true, 1, pred, residual).is_err());
+            assert!(run(true, 0, 0, residual).is_err());
+        }
+        let mut d = Decoder::default();
+        d.set_tolerant_residuals(true);
+        d.reset_for_next_major_sync();
+        assert!(d.state.tolerant_residuals);
+    }
+
+    #[test]
     fn row_remap_preserves_checksum_width_and_unassigned_lanes() {
         let mut seed = 0x9ab3_cfed_u32;
         let mut random = || {
@@ -2230,6 +2303,7 @@ mod tests {
                 fir: core::array::from_fn(|tap| if tap < orders.0 { random(11) } else { 0 }),
                 iir: core::array::from_fn(|tap| if tap < orders.1 { random(10) } else { 0 }),
                 orders,
+                allow_extra_bit: false,
                 shift: 8 + (random(4) & 7),
                 mask: !((1 << (random(3) & 3)) - 1),
             };
@@ -2321,6 +2395,7 @@ mod tests {
                             },
                         ),
                         orders,
+                        allow_extra_bit: false,
                         shift: 8 + (random(4) & 7),
                         mask: !((1 << (random(3) & 3)) - 1),
                     }

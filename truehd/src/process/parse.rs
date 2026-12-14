@@ -28,9 +28,57 @@ pub const RESTART_GAP_HISTORY: usize = 4;
 pub struct Parser {
     state: ParserState,
     resyncing: bool,
+    residuals: ResidualPolicy,
+}
+
+/// Playback exceptions, separate from the public conformance state. Keep
+/// repeated outliers from producing a warning per sample in a player.
+#[derive(Default)]
+pub(crate) struct ResidualPolicy {
+    enabled: bool,
+    reported: bool,
+}
+
+impl ResidualPolicy {
+    pub(crate) fn permits(&self, state: &ParserState) -> bool {
+        self.enabled
+            && state.fail_level == log::Level::Error
+            && state.format_sync == crate::structs::sync::MAJOR_SYNC_FBA
+            && state.substreams == Some(1)
+            && state.substream_index == 0
+            && {
+                let r = &state.substream_state[0].restart;
+                r.restart_sync_word == 0x31ea
+                    && r.min_chan == 0
+                    && r.max_chan <= 1
+                    && r.max_matrix_chan <= 1
+            }
+    }
+
+    pub(crate) fn report(&mut self, state: &ParserState) -> bool {
+        self.reported = true;
+        state.diagnostic_mode == DiagnosticMode::Collect
+    }
 }
 
 impl Parser {
+    /// Allow a single extra residual bit and a zero tap encoded with
+    /// zero precision in single-substream mono or stereo TrueHD. Off by
+    /// default. Strict validation takes precedence. Set this on the paired
+    /// decoder too. The setting survives resynchronisation.
+    pub fn set_tolerant_residuals(&mut self, enabled: bool) {
+        self.residuals = ResidualPolicy {
+            enabled,
+            reported: false,
+        };
+    }
+
+    /// Whether this parser has encountered a playback exception since
+    /// the last call to [`set_tolerant_residuals`](Self::set_tolerant_residuals).
+    pub fn used_tolerant_residuals(&self) -> bool {
+        self.residuals.reported
+    }
+
     /// Parses an audio frame into a structured access unit.
     ///
     /// Returns an [`AccessUnit`] containing parsed metadata, audio blocks,
@@ -72,7 +120,7 @@ impl Parser {
         }
 
         let reader = &mut BsIoSliceReader::from_slice(frame.as_ref());
-        let read = access_unit.read_into(&mut self.state, reader);
+        let read = access_unit.read_into(&mut self.state, reader, &mut self.residuals);
 
         let bit_offset = match read {
             Ok(()) => None,
@@ -896,6 +944,99 @@ mod tests {
     use super::{Branch, Parser, ParserState};
     use crate::utils::timing::TimingContext;
     use log::Level;
+
+    fn mono_parser() -> Parser {
+        let mut parser = Parser::default();
+        parser.state.format_sync = crate::structs::sync::MAJOR_SYNC_FBA;
+        parser.state.substreams = Some(1);
+        let r = &mut parser.state.substream_state[0].restart;
+        r.restart_sync_word = 0x31ea;
+        r.block_index = 1;
+        r.max_lsbs = 25;
+        r.huff_lsbs[0] = 25;
+        parser
+    }
+
+    #[test]
+    fn extra_bit_preserves_both_limits_and_the_diagnostics() {
+        use crate::structs::block::Block;
+        use crate::utils::bitstream_io::BsIoSliceReader;
+        use crate::utils::diagnostic::DiagnosticMode;
+
+        for (byte, expected) in [(0, -(1 << 24)), (255, (1 << 24) - 1)] {
+            let mut parser = mono_parser();
+            let mut data = [byte; 26];
+            data[0] &= 0x7f; // No header, then eight 25-bit residuals.
+            let read = |parser: &mut Parser| {
+                let mut reader = BsIoSliceReader::from_slice(&data);
+                let mut block = Block::default();
+                block.read_into(&mut parser.state, &mut reader, &mut parser.residuals)?;
+                assert_eq!(reader.position()?, 201);
+                Ok::<_, anyhow::Error>(block)
+            };
+            assert!(read(&mut parser).is_err());
+            parser.set_tolerant_residuals(true);
+            parser.set_diagnostic_mode(DiagnosticMode::Collect);
+            let block = read(&mut parser).unwrap();
+            assert!(block.block_data.iter().all(|row| row[0] == expected));
+            assert!(parser.used_tolerant_residuals());
+            assert_eq!(parser.take_diagnostics().len(), 8);
+            for offset in [-1, 1] {
+                if (offset > 0) == (expected > 0) {
+                    parser.state.substream_state[0].restart.huff_offset[0] = offset;
+                    assert!(read(&mut parser).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extra_width_requires_an_uncoded_unshifted_channel() {
+        use crate::structs::channel::ChannelParams;
+        use crate::utils::bitstream_io::BsIoSliceReader;
+        let mut parser = mono_parser();
+        parser.set_tolerant_residuals(true);
+        let read = |parser: &mut Parser, code: u8, width: u8| {
+            // No updates to filters or offset, two code bits, five width bits.
+            let data = [(code << 3) | (width >> 2), width << 6];
+            let mut reader = BsIoSliceReader::from_slice(&data);
+            ChannelParams::read_with_policy(
+                &mut parser.state,
+                &mut reader,
+                0,
+                &mut parser.residuals,
+            )
+        };
+        assert_eq!(read(&mut parser, 0, 25).unwrap().huff_lsbs, 25);
+        assert!(read(&mut parser, 1, 25).is_err());
+        assert!(read(&mut parser, 0, 26).is_err());
+        parser.state.substream_state[0].restart.quantiser_step_size[0] = 1;
+        assert!(read(&mut parser, 0, 25).is_err());
+        parser.state.substream_state[0].restart.quantiser_step_size[0] = 0;
+        parser.state.substream_state[0].restart.max_lsbs = 24;
+        assert!(read(&mut parser, 0, 25).is_err());
+    }
+
+    #[test]
+    fn playback_exceptions_are_opt_in_and_limited_to_mono_or_stereo() {
+        let mut p = mono_parser();
+        assert!(!p.residuals.permits(&p.state));
+        p.set_tolerant_residuals(true);
+        assert!(p.residuals.permits(&p.state));
+        p.set_fail_level(Level::Warn);
+        assert!(!p.residuals.permits(&p.state));
+        p.set_fail_level(Level::Error);
+        p.state.substreams = Some(2);
+        assert!(!p.residuals.permits(&p.state));
+        p.state.substreams = Some(1);
+        p.state.substream_state[0].restart.max_matrix_chan = 5;
+        assert!(!p.residuals.permits(&p.state));
+        p.state.substream_state[0].restart.max_matrix_chan = 1;
+        p.state.format_sync = crate::structs::sync::MAJOR_SYNC_FBB;
+        assert!(!p.residuals.permits(&p.state));
+        p.reset_for_next_major_sync();
+        assert!(p.residuals.enabled);
+    }
 
     /// Past a rejected branch the stream starts its `hires_output_timing` field again from
     /// the preamble. The reader must take that preamble as one, not as data bits of the field

@@ -16,7 +16,7 @@ use log::{info, trace, warn};
 
 use crate::log_or_err;
 use crate::process::decode::DecoderState;
-use crate::process::parse::{ParserRestartState, ParserState};
+use crate::process::parse::{ParserRestartState, ParserState, ResidualPolicy};
 use crate::structs::channel::ChannelParams;
 use crate::structs::matrix::Matrixing;
 use crate::structs::restart_header::{Guards, GuardsField, RestartHeader};
@@ -218,7 +218,12 @@ impl BlockHeader {
     /// Read a block header into `self`, which must be freshly defaulted. In place
     /// because a header is 5 KiB of mostly absent updates, which returning it
     /// would copy twice on the way to its block.
-    fn read_into(&mut self, state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<()> {
+    fn read_into(
+        &mut self,
+        state: &mut ParserState,
+        reader: &mut BsIoSliceReader,
+        policy: &mut ResidualPolicy,
+    ) -> Result<()> {
         let samples_per_au = state.samples_per_au;
         let restart = &mut state.substream_state_mut()?.restart;
         let max_shift = restart.max_shift;
@@ -298,7 +303,8 @@ impl BlockHeader {
         for chi in restart.min_chan..=restart.max_chan {
             // params_for_this_chan
             if reader.get()? {
-                bh.channel_params[chi] = Some(ChannelParams::read(state, reader, chi)?);
+                bh.channel_params[chi] =
+                    Some(ChannelParams::read_with_policy(state, reader, chi, policy)?);
             }
         }
 
@@ -341,7 +347,7 @@ impl BlockHeader {
 impl Block {
     pub fn read(state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<Self> {
         let mut b = Block::default();
-        b.read_into(state, reader)?;
+        b.read_into(state, reader, &mut ResidualPolicy::default())?;
         Ok(b)
     }
 
@@ -360,6 +366,7 @@ impl Block {
         &mut self,
         state: &mut ParserState,
         reader: &mut BsIoSliceReader,
+        policy: &mut ResidualPolicy,
     ) -> Result<()> {
         let header_setup = Timer::start();
         let b = self;
@@ -373,7 +380,7 @@ impl Block {
 
             b.block_header
                 .insert(BlockHeader::default())
-                .read_into(state, reader)?;
+                .read_into(state, reader, policy)?;
         }
 
         b.block_data_bits = if state.substream_state()?.restart.error_protect {
@@ -553,7 +560,14 @@ impl Block {
             .take(max_chan + 1)
             .skip(min_chan)
         {
-            if lsbs > max_lsbs {
+            // The quantiser can change without a new channel header.
+            if lsbs > max_lsbs
+                || (lsbs == 25
+                    && restart_sync_word != 0x31ec
+                    && (huff_type[chi] != 0
+                        || quantiser_step_size[chi] != 0
+                        || !policy.permits(state)))
+            {
                 bail!(BlockError::HuffLsbsTooLarge {
                     channel: chi,
                     actual: lsbs as usize,
@@ -798,10 +812,24 @@ impl Block {
                 if checked {
                     let huff_size = reader.position()? - huff_start_pos;
 
-                    if audio_data >= 1 << 23 {
-                        bail!(BlockError::HuffmanPositiveSaturation);
-                    } else if audio_data < -(1 << 23) {
-                        bail!(BlockError::HuffmanNegativeSaturation);
+                    if !(-(1 << 23)..1 << 23).contains(&audio_data) {
+                        let error = if audio_data < 0 {
+                            BlockError::HuffmanNegativeSaturation
+                        } else {
+                            BlockError::HuffmanPositiveSaturation
+                        };
+                        // A prediction error can be wider than both the input
+                        // and the reconstructed sample. Do not mask it down.
+                        if quantiser_step_size != 0
+                            || !(24..=25).contains(&max_lsbs)
+                            || !(-(1 << 24)..1 << 24).contains(&audio_data)
+                            || !policy.permits(state)
+                        {
+                            bail!(error);
+                        }
+                        if policy.report(state) {
+                            log_or_err!(state, Warn, anyhow!(error), reader);
+                        }
                     }
 
                     if chi == min_chan && huff_size + bypassed_lsb_bits > 32 {
