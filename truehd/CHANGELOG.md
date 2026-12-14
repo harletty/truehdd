@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Parsing reads an uncoded residual of 23 or 24 bits through the word it carries from one sample to the next, as it does a shorter one, instead of through the general reader. The output is unchanged
+- Parsing reads a block's samples a row at a time, at widths settled once for the block, where the block has one or two channels, or where its channels at either end carry no bits. The output is unchanged
 
 
 ## [0.9.0] - 2026-12-12
