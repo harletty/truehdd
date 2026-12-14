@@ -72,9 +72,11 @@ struct SampleRead {
 
 impl SampleRead {
     fn new(huff_type: usize, huff_lsbs: u32, huff_offset: i32, quantiser_step_size: u32) -> Self {
-        // No more bits after the code than a window gives up at once along with
-        // the longest code, which also keeps the arithmetic from overflowing.
-        if quantiser_step_size > huff_lsbs || huff_lsbs - quantiser_step_size > 22 || huff_type > 3
+        // A window consumes at most 31 bits. Reserve nine for a Huffman
+        // code, but an uncoded 24-bit residual needs no prefix.
+        if quantiser_step_size > huff_lsbs
+            || (huff_lsbs - quantiser_step_size > 22 && !(huff_type == 0 && huff_lsbs <= 24))
+            || huff_type > 3
         {
             return Self::default();
         }
@@ -693,5 +695,42 @@ impl Block {
 
         // The samples stay in the block: the decoder reads them from it.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_residuals_fit_the_window_through_24_bits() {
+        for width in [23, 24] {
+            for shift in 0..=width - 23 {
+                let bits = width - shift;
+                for offset in [-16384, 0, 16383] {
+                    let read = SampleRead::new(0, width, offset, shift);
+                    assert!(read.plain && read.table.is_none());
+                    assert_eq!(read.lsbs_bits, bits);
+                    for raw in [
+                        0,
+                        1,
+                        (1 << (bits - 1)) - 1,
+                        1 << (bits - 1),
+                        (1 << bits) - 1,
+                    ] {
+                        let word = (raw as u64) << (64 - bits);
+                        let low = (word >> 32 >> (32 - read.lsbs_bits)) as i32;
+                        let got = (low + read.bias) << read.quantiser_step_size;
+                        let expected = (raw - (1 << (bits - 1)) + offset) << shift;
+                        assert_eq!(got, expected);
+                    }
+                }
+            }
+            for table in 1..=3 {
+                assert!(!SampleRead::new(table, width, 0, 0).plain);
+            }
+        }
+        assert!(!SampleRead::new(0, 25, 0, 0).plain);
+        assert!(!SampleRead::new(0, 23, 0, 24).plain);
     }
 }

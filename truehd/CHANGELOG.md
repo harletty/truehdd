@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Parsing reads an uncoded residual of 23 or 24 bits through the word it carries from one sample to the next, as it does a shorter one, instead of through the general reader. The output is unchanged
+
 ## [0.9.0] - 2026-12-12
 
 ### Added
