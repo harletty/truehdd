@@ -9,7 +9,7 @@ use std::fmt::Display;
 
 use crate::log_or_err;
 use crate::process::decode::DecoderState;
-use crate::process::parse::ParserState;
+use crate::process::parse::{ParserState, ResidualPolicy};
 use crate::structs::filter::{CoeffType, FilterCoeffs};
 use crate::structs::oamd::BedAssignment;
 use crate::structs::restart_header::GuardsField;
@@ -330,6 +330,15 @@ pub struct ChannelParams {
 
 impl ChannelParams {
     pub fn read(state: &mut ParserState, reader: &mut BsIoSliceReader, chi: usize) -> Result<Self> {
+        Self::read_with_policy(state, reader, chi, &mut ResidualPolicy::default())
+    }
+
+    pub(crate) fn read_with_policy(
+        state: &mut ParserState,
+        reader: &mut BsIoSliceReader,
+        chi: usize,
+        policy: &mut ResidualPolicy,
+    ) -> Result<Self> {
         let mut cp = ChannelParams::default();
 
         let mut new_filter = false;
@@ -338,7 +347,16 @@ impl ChannelParams {
         if guards.need_change(GuardsField::CoeffsA) {
             // new_coeffs_a
             if reader.get()? {
-                let coeffs_a = FilterCoeffs::read(reader, CoeffType::A)?;
+                let coeffs_a =
+                    FilterCoeffs::read_inner(reader, CoeffType::A, policy.permits(state))?;
+                if coeffs_a.order != 0 && coeffs_a.coeff_q == 0 && policy.report(state) {
+                    log_or_err!(
+                        state,
+                        Warn,
+                        anyhow!(crate::utils::errors::FilterError::InvalidCoeffQ(0)),
+                        reader
+                    );
+                }
 
                 new_filter = true;
                 cp.coeffs_a = Some(coeffs_a);
@@ -411,9 +429,17 @@ impl ChannelParams {
         restart.huff_type[chi] = cp.huff_type;
 
         if cp.huff_lsbs > max_huff_lsbs {
+            let extended = cp.huff_lsbs == 25
+                && restart.max_lsbs == 25
+                && cp.huff_type == 0
+                && restart.quantiser_step_size[chi] == 0
+                && policy.permits(state);
+            if extended && !policy.report(state) {
+                return Ok(cp);
+            }
             log_or_err!(
                 state,
-                Error,
+                if extended { Warn } else { Error },
                 anyhow!(ChannelError::HuffLsbsTooLarge {
                     chan: chi,
                     max: max_huff_lsbs,

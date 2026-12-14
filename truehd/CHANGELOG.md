@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Parser::set_tolerant_residuals` and `Decoder::set_tolerant_residuals` let a player read a single-substream mono or stereo stream whose uncoded residuals take 25 bits, or whose first filter is one null tap with a `coeff_q` of 0. Both are off by default and do nothing below the `Error` fail level; set both, and `Parser::used_tolerant_residuals` says whether the stream needed it. The samples decoded still have to fit 24 bits and pass the lossless check
+
 ## [0.9.0] - 2026-12-12
 
 ### Added

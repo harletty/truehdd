@@ -51,6 +51,14 @@ pub enum CoeffType {
 
 impl FilterCoeffs {
     pub fn read(reader: &mut BsIoSliceReader, coeff_type: CoeffType) -> Result<Self> {
+        Self::read_inner(reader, coeff_type, false)
+    }
+
+    pub(crate) fn read_inner(
+        reader: &mut BsIoSliceReader,
+        coeff_type: CoeffType,
+        allow_zero_tap: bool,
+    ) -> Result<Self> {
         let mut fc = Self {
             order: reader.get_n(4)?,
             ..Default::default()
@@ -65,7 +73,9 @@ impl FilterCoeffs {
         if fc.order != 0 {
             fc.coeff_q = reader.get_n(4)?;
 
-            if fc.coeff_q < 8 {
+            let zero_tap =
+                allow_zero_tap && coeff_type == CoeffType::A && fc.order == 1 && fc.coeff_q == 0;
+            if fc.coeff_q < 8 && !zero_tap {
                 bail!(FilterError::InvalidCoeffQ(fc.coeff_q));
             }
 
@@ -104,6 +114,11 @@ impl FilterCoeffs {
                 fc.coeff[i] = coeff;
             }
 
+            // Zero precision is harmless only when this prediction is
+            // identically zero. Keep the encoded order and state updates.
+            if zero_tap && (fc.coeff_bits != 1 || fc.coeff_shift != 0 || fc.coeff[0] != 0) {
+                bail!(FilterError::InvalidCoeffQ(0));
+            }
             fc.new_states = reader.get()?;
 
             if fc.new_states {
@@ -159,5 +174,34 @@ impl FilterCoeffs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_single_null_fir_tap_can_have_zero_precision() {
+        // Order one, Q zero, one coefficient bit, no shift or state.
+        let read = |data: &[u8], kind, allow| {
+            FilterCoeffs::read_inner(&mut BsIoSliceReader::from_slice(data), kind, allow)
+        };
+        let empty = [0x10, 0x08, 0];
+        let f = read(&empty, CoeffType::A, true).unwrap();
+        assert_eq!(f.coeff[0], 0);
+        assert_eq!(f.order, 1);
+        assert!(read(&empty, CoeffType::A, false).is_err());
+        assert!(read(&empty, CoeffType::B, true).is_err());
+        for data in [
+            [0x10, 0x08, 0x80],
+            [0x10, 0x09, 0],
+            [0x10, 0x08, 0x40],
+            [0x11, 0x08, 0],
+            [0x20, 0x08, 0],
+        ] {
+            assert!(read(&data, CoeffType::A, true).is_err());
+        }
+        assert!(read(&empty[..2], CoeffType::A, true).is_err());
     }
 }

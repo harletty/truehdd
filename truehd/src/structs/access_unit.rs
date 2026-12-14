@@ -4,7 +4,7 @@ use log::trace;
 
 use crate::log_or_err;
 use crate::process::decode::DecoderState;
-use crate::process::parse::ParserState;
+use crate::process::parse::{ParserState, ResidualPolicy};
 use crate::process::{MAX_PRESENTATIONS, PresentationMap};
 use crate::structs::channel::ChannelLabel;
 use crate::structs::extra_data::ExtraData;
@@ -74,7 +74,7 @@ impl AccessUnit {
     pub fn read(state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<Self> {
         let mut au = Self::default();
 
-        au.read_into(state, reader)?;
+        au.read_into(state, reader, &mut ResidualPolicy::default())?;
         Ok(au)
     }
 
@@ -85,6 +85,7 @@ impl AccessUnit {
         &mut self,
         state: &mut ParserState,
         reader: &mut BsIoSliceReader,
+        policy: &mut ResidualPolicy,
     ) -> Result<()> {
         let access_unit = Timer::start();
         state.is_major_sync = false;
@@ -241,7 +242,7 @@ impl AccessUnit {
                 segment.clear();
                 continue;
             }
-            segment.read_into(state, reader)?;
+            segment.read_into(state, reader, policy)?;
             state.has_parsed_substream = true;
         }
         for segment in au.substream_segment.iter_mut().skip(substreams) {
