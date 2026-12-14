@@ -713,11 +713,27 @@ impl DecoderState {
                     let from_rows = &from.rematrix_buffer[block_rows.clone()];
                     let to_rows = &mut self.rematrix_buffer[block_rows.clone()];
 
-                    // A channel at a time: a substream brings a few channels of the
-                    // row, and a copy of that run is a call for a handful of bytes.
-                    for chi in from.min_chan..=from.max_chan {
-                        for (to, from) in to_rows.iter_mut().zip(from_rows) {
-                            to[chi] = from[chi];
+                    let start = from.min_chan;
+                    let end = from.max_chan + 1;
+                    macro_rules! copy_channels {
+                        ($count:expr) => {
+                            for (to, from) in to_rows.iter_mut().zip(from_rows) {
+                                to[start..start + $count]
+                                    .copy_from_slice(&from[start..start + $count]);
+                            }
+                        };
+                    }
+                    match end.saturating_sub(start) {
+                        2 => copy_channels!(2),
+                        4 => copy_channels!(4),
+                        6 => copy_channels!(6),
+                        8 => copy_channels!(8),
+                        _ => {
+                            for chi in start..end {
+                                for (to, from) in to_rows.iter_mut().zip(from_rows) {
+                                    to[chi] = from[chi];
+                                }
+                            }
                         }
                     }
                 }
@@ -874,31 +890,14 @@ impl DecoderState {
                     ss_state.output_bits = 0;
                 }
 
-                let mut lossless_check_data = 0;
-                let mut output_bits = 0u32;
-
-                // A channel at a time, so that its shift and its place are settled
-                // once. The rows need no clearing: the channels written are the same
-                // from one restart header to the next, which starts from zeroed rows.
-                for chi in 0..max_matrix_chan + 1 {
-                    let ch_assign = ch_assign[chi];
-                    let output_shift = output_shift[chi];
-
-                    for (row, output_row) in rows.iter().zip(output_rows.iter_mut()) {
-                        let mut output = row[chi];
-
-                        if output_shift < 0 {
-                            output >>= -output_shift;
-                        } else {
-                            output <<= output_shift;
-                        }
-
-                        output_row[ch_assign] = output;
-
-                        lossless_check_data ^= (output & 0xFFFFFF) << (chi & 7);
-                        output_bits |= (output ^ (output >> 31)) as u32;
-                    }
-                }
+                let (lossless_check_data, output_bits) = remap(
+                    rows,
+                    output_rows,
+                    max_matrix_chan + 1,
+                    &ch_assign,
+                    &output_shift,
+                    Kernel::available(),
+                );
 
                 ss_state.output_bits |= output_bits;
                 ss_state.lossless_check_i32 ^= lossless_check_data;
@@ -1482,6 +1481,101 @@ mod avx2 {
     }
 }
 
+fn remap(
+    rows: &[[i32; 16]],
+    output_rows: &mut [[i32; 16]],
+    channels: usize,
+    ch_assign: &[usize; 16],
+    output_shift: &[i8; 16],
+    _kernel: Kernel,
+) -> (i32, u32) {
+    #[cfg(all(target_arch = "x86_64", not(truehd_force_scalar)))]
+    if _kernel == Kernel::Avx512
+        && channels >= 6
+        && output_shift[..channels]
+            .iter()
+            .all(|v| v.unsigned_abs() < 32)
+    {
+        // SAFETY: the kernel dispatch checked AVX-512F.
+        return unsafe { remap_rows(rows, output_rows, channels, ch_assign, output_shift) };
+    }
+    let mut lossless_check_data = 0;
+    let mut output_bits = 0u32;
+
+    // A channel at a time, so that its shift and its place are settled
+    // once. The rows need no clearing: the channels written are the same
+    // from one restart header to the next, which starts from zeroed rows.
+    for chi in 0..channels {
+        let ch_assign = ch_assign[chi];
+        let output_shift = output_shift[chi];
+
+        for (row, output_row) in rows.iter().zip(output_rows.iter_mut()) {
+            let mut output = row[chi];
+
+            if output_shift < 0 {
+                output >>= -output_shift;
+            } else {
+                output <<= output_shift;
+            }
+
+            output_row[ch_assign] = output;
+
+            lossless_check_data ^= (output & 0xFFFFFF) << (chi & 7);
+            output_bits |= (output ^ (output >> 31)) as u32;
+        }
+    }
+
+    (lossless_check_data, output_bits)
+}
+
+// One row per register. Keep checksum lanes in coded order even when
+// destinations are sparse or repeated (the last write wins).
+#[cfg(all(target_arch = "x86_64", not(truehd_force_scalar)))]
+#[target_feature(enable = "avx512f")]
+unsafe fn remap_rows(
+    rows: &[[i32; 16]],
+    output_rows: &mut [[i32; 16]],
+    channels: usize,
+    ch_assign: &[usize; 16],
+    output_shift: &[i8; 16],
+) -> (i32, u32) {
+    use std::arch::x86_64::*;
+    let mut perm = [0i32; 16];
+    let mut dst_mask = 0u16;
+    for (i, &dst) in ch_assign[..channels].iter().enumerate() {
+        perm[dst] = i as i32;
+        dst_mask |= 1u16 << dst;
+    }
+    let src_mask = ((1u32 << channels) - 1) as u16;
+    // SAFETY: every unaligned load and store operates on a full 16-i32 array.
+    unsafe {
+        let order = _mm512_loadu_si512(perm.as_ptr().cast());
+        let left = _mm512_loadu_si512(output_shift.map(|x| i32::from(x).max(0)).as_ptr().cast());
+        let right =
+            _mm512_loadu_si512(output_shift.map(|x| (-i32::from(x)).max(0)).as_ptr().cast());
+        let mut xor = _mm512_setzero_si512();
+        let mut bits = _mm512_setzero_si512();
+        for (src, dst) in rows.iter().zip(output_rows) {
+            let v = _mm512_maskz_loadu_epi32(src_mask, src.as_ptr());
+            let v = _mm512_srav_epi32(_mm512_sllv_epi32(v, left), right);
+            _mm512_mask_storeu_epi32(
+                dst.as_mut_ptr(),
+                dst_mask,
+                _mm512_permutexvar_epi32(order, v),
+            );
+            xor = _mm512_xor_si512(xor, v);
+            bits = _mm512_or_si512(bits, _mm512_xor_si512(v, _mm512_srai_epi32::<31>(v)));
+        }
+        let mut lanes = [0i32; 16];
+        _mm512_storeu_si512(lanes.as_mut_ptr().cast(), xor);
+        let mut check = 0;
+        for (i, v) in lanes.into_iter().enumerate() {
+            check ^= (v & 0xFFFFFF) << (i & 7);
+        }
+        (check, _mm512_reduce_or_epi32(bits) as u32)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx512 {
     use super::{LaneStates, MAX_LANES, Recorrelator, STATE_BASE};
@@ -2007,6 +2101,52 @@ fn padded_rows<T: Copy + Default>(rows: &[[T; 16]]) -> Box<[[T; 16]; 160]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_remap_preserves_checksum_width_and_unassigned_lanes() {
+        let mut seed = 0x9ab3_cfed_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let rows: Vec<[i32; 16]> = (0..160)
+            .map(|_| std::array::from_fn(|_| random() as i32))
+            .collect();
+        for channels in 1..=16 {
+            for length in [1, 8, 32, 40, 80, 160] {
+                for repeated in [false, true] {
+                    let shifts = std::array::from_fn(|_| ((random() % 63) as i32 - 31) as i8);
+                    let dest = std::array::from_fn(|i| {
+                        if repeated {
+                            (random() % 9) as usize
+                        } else {
+                            15 - i
+                        }
+                    });
+                    let mut expected = vec![[0x1234; 16]; length];
+                    let mut actual = expected.clone();
+                    let a = remap(
+                        &rows[..length],
+                        &mut expected,
+                        channels,
+                        &dest,
+                        &shifts,
+                        Kernel::Scalar,
+                    );
+                    let b = remap(
+                        &rows[..length],
+                        &mut actual,
+                        channels,
+                        &dest,
+                        &shifts,
+                        Kernel::available(),
+                    );
+                    assert_eq!(a, b);
+                    assert_eq!(expected, actual);
+                }
+            }
+        }
+    }
 
     /// A matrix taken a whole row at a time leaves the rows that one product at
     /// a time leaves, whichever channels it reads, with and without dither.

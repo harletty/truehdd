@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AccessUnit::has_invalid_branch` and `DecoderState::has_invalid_branch` mark the access unit where the stream restarts at a branch the buffer-model conditions reject, the counterpart of `has_valid_branch` (#37)
 
 ### Changed
+- `Decoder::decode_presentation_into` takes less time on multichannel streams, especially on processors with AVX-512. Callers get the same samples and integrity checks without changing their code.
 - **BREAKING**: `DecoderSubstreamState` no longer has the `bypassed_lsb` and `block_data` fields, since the decoder now reads a block's samples from the `Block` itself. `Decoder::decode_presentation` builds its result directly instead of cloning it out of a boxed array of every presentation. Decoding takes about a fifth less time
 - **BREAKING**: `BsIoSliceReader` is now `SliceBitReader`, a reader over the slice itself, and its `get_n` and `get_s` take the `UnsignedBits` and `SignedBits` traits instead of `bitstream_io`'s; `diagnostic::bit_position` takes a `BsIoSliceReader`. Decoding takes about 40% less time. `BitstreamIoReader` is unchanged
 - `Crc8::update` advances eight bytes per step instead of one, with the same result. The substream check runs over every byte of the stream, and decoding takes 1 to 5% less time
