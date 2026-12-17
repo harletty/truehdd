@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Decoding copies the channels a substream takes from the one before it a row at a time where there are two, four, six or eight of them. The output is unchanged
+
 ## [0.9.0] - 2026-12-12
 
 ### Added
