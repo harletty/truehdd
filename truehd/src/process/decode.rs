@@ -135,6 +135,22 @@ impl Decoder {
         self.state.tolerant_residuals = enabled;
     }
 
+    /// The kernel the prediction filters and the matrices run with: the widest
+    /// the processor has, unless [`limit_kernel`](Self::limit_kernel) held it
+    /// to a narrower one.
+    #[cfg(feature = "simd")]
+    pub fn kernel(&self) -> Kernel {
+        self.state.kernel
+    }
+
+    /// Holds the decoder to `widest` or to the widest kernel the processor has,
+    /// whichever is the narrower. The output is the same with every kernel: this
+    /// is for checking one against another, and for measuring them.
+    #[cfg(feature = "simd")]
+    pub fn limit_kernel(&mut self, widest: Kernel) {
+        self.state.kernel = widest.min(Kernel::available());
+    }
+
     /// Resets stream state after a fatal decode failure.
     ///
     /// After a decode error, internal DSP state (filter memory, matrix
@@ -150,6 +166,8 @@ impl Decoder {
         self.state = DecoderState {
             fail_level: self.state.fail_level,
             tolerant_residuals: self.state.tolerant_residuals,
+            #[cfg(feature = "simd")]
+            kernel: self.state.kernel,
             ..Default::default()
         };
     }
@@ -384,6 +402,13 @@ pub struct DecoderState {
     pub zero_samples: usize,
     pub oamd: VecDeque<ObjectAudioMetadataPayload>,
     pub substream_info_changed: bool,
+
+    /// Where the filters of a block keep their states while it is decoded. Nothing
+    /// in it outlives the block.
+    #[cfg(feature = "simd")]
+    recorrelator_states: Box<LaneStateBuffer>,
+    #[cfg(feature = "simd")]
+    kernel: Kernel,
 }
 
 impl Default for DecoderState {
@@ -414,6 +439,10 @@ impl Default for DecoderState {
             zero_samples: 0,
             oamd: VecDeque::with_capacity(4),
             substream_info_changed: false,
+            #[cfg(feature = "simd")]
+            recorrelator_states: Box::new(LaneStateBuffer([[[0; MAX_LANES]; 2]; STATE_BASE + 8])),
+            #[cfg(feature = "simd")]
+            kernel: Kernel::available(),
         }
     }
 }
@@ -618,6 +647,26 @@ impl DecoderState {
         let samples_per_au = self.samples_per_au;
         let current_substream_index = self.substream_index;
 
+        // The rows of the block are taken from the buffers of the substream, which hold
+        // 160. The parser refuses a segment of more samples than the access unit has;
+        // an access unit that did not come from it is refused here, before a kernel
+        // reads the rows without the checks of an index.
+        #[cfg(feature = "simd")]
+        {
+            let decoded_so_far = self.substream_state[current_substream_index].decoded_sample_len;
+            if decoded_so_far + block_size > samples_per_au.min(160) {
+                bail!(crate::utils::errors::SubstreamError::SampleCountMismatch {
+                    substream: current_substream_index,
+                    decoded: decoded_so_far + block_size,
+                    expected: samples_per_au,
+                });
+            }
+        }
+        #[cfg(feature = "simd")]
+        let kernel = self.kernel;
+        #[cfg(not(feature = "simd"))]
+        let kernel = ();
+
         // A block holds the rows its own header announced. One read under another
         // block size than the decoder is at reads as zeros past its last row.
         let mut padded_data = None;
@@ -683,9 +732,46 @@ impl DecoderState {
                 }
             };
 
+            #[cfg(not(feature = "simd"))]
             for chi in min_chan..=max_chan {
                 let [fir, iir] = &mut coeff_state.each_mut().map(|state| &mut state[chi]);
                 recorrelate(&filter(chi), [fir, iir], block_data, rows, chi, wide)?;
+            }
+
+            #[cfg(feature = "simd")]
+            {
+                let lanes = kernel.lanes();
+                let mut chi = min_chan;
+
+                while chi <= max_chan {
+                    if lanes != 0 {
+                        let channels = (max_chan + 1 - chi).min(lanes);
+                        let mut filters = [Recorrelator::default(); MAX_LANES];
+                        for (lane, lane_filter) in filters[..channels].iter_mut().enumerate() {
+                            *lane_filter = filter(chi + lane);
+                        }
+
+                        if recorrelate_lanes(
+                            kernel,
+                            &filters[..channels],
+                            coeff_state,
+                            &mut self.recorrelator_states.0,
+                            block_data,
+                            rows,
+                            chi,
+                            wide,
+                        ) {
+                            chi += channels;
+                            continue;
+                        }
+                    }
+
+                    // Where the lanes are not to be had, or to find which channel of
+                    // them left its range, and at which sample.
+                    let [fir, iir] = &mut coeff_state.each_mut().map(|state| &mut state[chi]);
+                    recorrelate(&filter(chi), [fir, iir], block_data, rows, chi, wide)?;
+                    chi += 1;
+                }
             }
         }
 
@@ -762,7 +848,16 @@ impl DecoderState {
                         let mask = !((1 << quantiser_step_size[dest]) - 1);
                         let terms = MatrixTerms::new(&ss_state.m_coeff[pmi][..matrix_terms], &[]);
 
-                        apply_steady_matrix(&terms, rows, bypassed_lsb, pmi, dest, mask, None);
+                        apply_steady_matrix(
+                            kernel,
+                            &terms,
+                            rows,
+                            bypassed_lsb,
+                            pmi,
+                            dest,
+                            mask,
+                            None,
+                        );
                     }
                 }
                 0x31EB => {
@@ -789,7 +884,16 @@ impl DecoderState {
                             dither_scale[pmi],
                         );
 
-                        apply_steady_matrix(&terms, rows, bypassed_lsb, pmi, dest, mask, dither);
+                        apply_steady_matrix(
+                            kernel,
+                            &terms,
+                            rows,
+                            bypassed_lsb,
+                            pmi,
+                            dest,
+                            mask,
+                            dither,
+                        );
                     }
                 }
                 0x31EC => {
@@ -825,6 +929,7 @@ impl DecoderState {
                         // product to take of every sample.
                         if !terms.has_delta() {
                             apply_steady_matrix(
+                                kernel,
                                 &terms,
                                 rows,
                                 bypassed_lsb,
@@ -879,26 +984,43 @@ impl DecoderState {
                 let mut lossless_check_data = 0;
                 let mut output_bits = 0u32;
 
-                // A channel at a time, so that its shift and its place are settled
-                // once. The rows need no clearing: the channels written are the same
-                // from one restart header to the next, which starts from zeroed rows.
-                for chi in 0..max_matrix_chan + 1 {
-                    let ch_assign = ch_assign[chi];
-                    let output_shift = output_shift[chi];
+                // A whole row at a time where the processor has a register for one.
+                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                let whole_rows = remap_rows(
+                    kernel,
+                    rows,
+                    output_rows,
+                    max_matrix_chan + 1,
+                    &ch_assign,
+                    &output_shift,
+                );
+                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                let whole_rows: Option<(i32, u32)> = None;
 
-                    for (row, output_row) in rows.iter().zip(output_rows.iter_mut()) {
-                        let mut output = row[chi];
+                if let Some(whole_rows) = whole_rows {
+                    (lossless_check_data, output_bits) = whole_rows;
+                } else {
+                    // A channel at a time, so that its shift and its place are settled
+                    // once. The rows need no clearing: the channels written are the same
+                    // from one restart header to the next, which starts from zeroed rows.
+                    for chi in 0..max_matrix_chan + 1 {
+                        let ch_assign = ch_assign[chi];
+                        let output_shift = output_shift[chi];
 
-                        if output_shift < 0 {
-                            output >>= -output_shift;
-                        } else {
-                            output <<= output_shift;
+                        for (row, output_row) in rows.iter().zip(output_rows.iter_mut()) {
+                            let mut output = row[chi];
+
+                            if output_shift < 0 {
+                                output >>= -output_shift;
+                            } else {
+                                output <<= output_shift;
+                            }
+
+                            output_row[ch_assign] = output;
+
+                            lossless_check_data ^= (output & 0xFFFFFF) << (chi & 7);
+                            output_bits |= (output ^ (output >> 31)) as u32;
                         }
-
-                        output_row[ch_assign] = output;
-
-                        lossless_check_data ^= (output & 0xFFFFFF) << (chi & 7);
-                        output_bits |= (output ^ (output >> 31)) as u32;
                     }
                 }
 
@@ -1132,6 +1254,737 @@ fn recorrelate_at<const FIR: usize, const IIR: usize>(
     Ok(())
 }
 
+#[cfg(feature = "simd")]
+/// The most channels [`recorrelate_lanes`] runs side by side, which is how many
+/// the widest kernel takes.
+const MAX_LANES: usize = 8;
+
+#[cfg(feature = "simd")]
+/// The states of both filters of every lane at one sample. A kernel with fewer
+/// lanes than [`MAX_LANES`] uses the first of them.
+type LaneStates = [[i64; MAX_LANES]; 2];
+
+/// The states of a block's filters, newest first, below the eight a block
+/// started with. Aligned for the widest kernel's loads.
+#[cfg(feature = "simd")]
+#[repr(C, align(64))]
+#[derive(Debug)]
+struct LaneStateBuffer([LaneStates; STATE_BASE + 8]);
+
+/// A kernel for the prediction filters and the matrices, from the narrowest to
+/// the widest. A [`Decoder`] takes the widest the processor has, found at run
+/// time, and [`Decoder::limit_kernel`] holds it to a narrower one. Every kernel
+/// gives the same output.
+#[cfg(feature = "simd")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Kernel {
+    /// A channel at a time, and a product at a time: the code every processor runs.
+    Scalar,
+    /// AVX2: four channels or eight products at a time.
+    Avx2,
+    /// AVX-512: eight channels at a time.
+    Avx512,
+}
+
+#[cfg(feature = "simd")]
+impl Kernel {
+    /// The widest kernel this processor runs.
+    pub fn available() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                return Self::Avx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return Self::Avx2;
+            }
+        }
+
+        Self::Scalar
+    }
+
+    /// How many channels [`recorrelate_lanes`] runs side by side with this kernel:
+    /// none where it cannot.
+    fn lanes(self) -> usize {
+        match self {
+            Self::Scalar => 0,
+            Self::Avx2 => 4,
+            Self::Avx512 => 8,
+        }
+    }
+}
+
+/// [`recorrelate`] for the channels `chi..chi + filters.len()`, at most as many
+/// as the kernel has lanes, side by side. `false` where the processor cannot,
+/// and where a state of any of them left its range: the rows are then not to be
+/// used, and the caller runs the channels one at a time, which reports the first.
+///
+/// One channel alone is held to twelve multiplications a sample, one after the
+/// other. Side by side, each multiplication is one instruction for all the lanes.
+#[cfg(feature = "simd")]
+#[allow(unused_variables, clippy::too_many_arguments)]
+fn recorrelate_lanes(
+    kernel: Kernel,
+    filters: &[Recorrelator],
+    coeff_state: &mut [[[i32; 8]; 16]; 2],
+    states: &mut [LaneStates; STATE_BASE + 8],
+    block_data: &[[i32; 16]],
+    rows: &mut [[i32; 16]],
+    chi: usize,
+    wide: bool,
+) -> bool {
+    match kernel {
+        // SAFETY: a decoder's kernel is never wider than the one `Kernel::available`
+        // found the processor has, which is all the function requires.
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512 => unsafe {
+            avx512::recorrelate_lanes(filters, coeff_state, states, block_data, rows, chi, wide)
+        },
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2 => unsafe {
+            avx2::recorrelate_lanes(filters, coeff_state, states, block_data, rows, chi, wide)
+        },
+        #[cfg(not(target_arch = "x86_64"))]
+        Kernel::Avx512 | Kernel::Avx2 => false,
+        Kernel::Scalar => false,
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod avx2 {
+    use super::{LaneStates, MAX_LANES, Recorrelator, STATE_BASE};
+    use std::arch::x86_64::*;
+
+    /// How many channels this kernel runs side by side.
+    const LANES: usize = 4;
+
+    #[inline(always)]
+    fn load(lanes: &[i64; MAX_LANES]) -> __m256i {
+        // SAFETY: the first four of eight `i64` are 32 readable bytes.
+        unsafe { _mm256_loadu_si256(lanes.as_ptr().cast()) }
+    }
+
+    #[inline(always)]
+    fn store(lanes: &mut [i64; MAX_LANES], value: __m256i) {
+        // SAFETY: the first four of eight `i64` are 32 writable bytes.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), value) }
+    }
+
+    #[inline(always)]
+    fn load_half(lanes: &[i32; LANES]) -> __m128i {
+        // SAFETY: an array of four `i32` is 16 readable bytes.
+        unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
+    }
+
+    #[inline(always)]
+    fn store_half(lanes: &mut [i32; LANES], value: __m128i) {
+        // SAFETY: an array of four `i32` is 16 writable bytes.
+        unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), value) }
+    }
+
+    #[inline(always)]
+    fn load_eight(channels: &[i32]) -> __m256i {
+        let channels: &[i32; 8] = channels.try_into().expect("eight channels");
+
+        // SAFETY: an array of eight `i32` is 32 readable bytes.
+        unsafe { _mm256_loadu_si256(channels.as_ptr().cast()) }
+    }
+
+    /// The sum of the products of eight channels with their coefficients, in
+    /// four parts. `odd_coeff` is `coeff` with each two neighbours swapped: a
+    /// multiplication takes every other value, so the odd ones are swapped
+    /// into the places of the even ones, with a shuffle rather than a 64-bit
+    /// shift, which the compiler would take for the widening of a product it
+    /// then has to make up from several.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn products(coeff: __m256i, odd_coeff: __m256i, channels: __m256i) -> __m256i {
+        _mm256_add_epi64(
+            _mm256_mul_epi32(coeff, channels),
+            _mm256_mul_epi32(odd_coeff, _mm256_shuffle_epi32::<0xB1>(channels)),
+        )
+    }
+
+    /// See [`super::apply_matrix`], for a matrix without deltas. `coeff` has a
+    /// matrix's coefficients in the places of their channels, and a row's
+    /// products are taken eight channels at a time: all sixteen with `UPPER`,
+    /// the lower eight without, for a matrix that reads none of the others.
+    /// `extra` is given the row's index in the block.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn apply_matrix<const UPPER: bool>(
+        coeff: &[i32; 16],
+        rows: &mut [[i32; 16]],
+        bypassed_lsb: &[[u8; 16]],
+        pmi: usize,
+        dest: usize,
+        mask: i32,
+        extra: impl Fn(usize) -> i64,
+    ) {
+        let lower_coeff = load_eight(&coeff[..8]);
+        let lower_odd_coeff = _mm256_shuffle_epi32::<0xB1>(lower_coeff);
+        let upper_coeff = load_eight(&coeff[8..]);
+        let upper_odd_coeff = _mm256_shuffle_epi32::<0xB1>(upper_coeff);
+
+        for (blki, (row, bypassed_lsb)) in rows.iter_mut().zip(bypassed_lsb).enumerate() {
+            let mut parts = products(lower_coeff, lower_odd_coeff, load_eight(&row[..8]));
+
+            if UPPER {
+                parts = _mm256_add_epi64(
+                    parts,
+                    products(upper_coeff, upper_odd_coeff, load_eight(&row[8..])),
+                );
+            }
+
+            let halves = _mm_add_epi64(
+                _mm256_castsi256_si128(parts),
+                _mm256_extracti128_si256::<1>(parts),
+            );
+            let acc = _mm_cvtsi128_si64(_mm_add_epi64(halves, _mm_unpackhi_epi64(halves, halves)))
+                + extra(blki);
+
+            row[dest] = (((acc >> 18) as i32) & mask) + bypassed_lsb[pmi] as i32;
+        }
+    }
+
+    /// See [`super::recorrelate_lanes`]. Lane `l` is channel `first + l`, where
+    /// `first` is `chi` unless that would run past the sixteenth channel. A lane
+    /// outside `chi..chi + filters.len()` has zero coefficients and takes zero
+    /// residuals, so its states stay zero, and it leaves its channel alone.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn recorrelate_lanes(
+        filters: &[Recorrelator],
+        coeff_state: &mut [[[i32; 8]; 16]; 2],
+        states: &mut [LaneStates; STATE_BASE + 8],
+        block_data: &[[i32; 16]],
+        rows: &mut [[i32; 16]],
+        chi: usize,
+        wide: bool,
+    ) -> bool {
+        let block_size = block_data.len().min(rows.len()).min(STATE_BASE);
+        let first = chi.min(16 - LANES);
+        let lane_of = |channel: usize| channel - first;
+
+        if chi + filters.len() > first + LANES {
+            return false;
+        }
+
+        let mut fir = [[0i64; MAX_LANES]; 8];
+        let mut iir = [[0i64; MAX_LANES]; 4];
+        let mut shift = [0i64; MAX_LANES];
+        let mut mask = [0i64; MAX_LANES];
+        let mut live = [0i32; LANES];
+
+        for (channel, filter) in (chi..).zip(filters) {
+            let lane = lane_of(channel);
+
+            for (tap, coeff) in filter.fir.iter().enumerate() {
+                fir[tap][lane] = *coeff as i64;
+            }
+            for (tap, coeff) in filter.iir.iter().enumerate() {
+                iir[tap][lane] = *coeff as i64;
+            }
+            // As a scalar shift takes its count.
+            shift[lane] = (filter.shift & 63) as i64;
+            mask[lane] = filter.mask;
+            live[lane] = -1;
+        }
+
+        for (tap, states) in states[STATE_BASE..].iter_mut().enumerate() {
+            *states = [[0; MAX_LANES]; 2];
+
+            for channel in chi..chi + filters.len() {
+                states[0][lane_of(channel)] = coeff_state[0][channel][tap] as i64;
+                states[1][lane_of(channel)] = coeff_state[1][channel][tap] as i64;
+            }
+        }
+
+        let mut fir_lanes = [_mm256_setzero_si256(); 8];
+        for (lanes, coeff) in fir_lanes.iter_mut().zip(&fir) {
+            *lanes = load(coeff);
+        }
+        let mut iir_lanes = [_mm256_setzero_si256(); 4];
+        for (lanes, coeff) in iir_lanes.iter_mut().zip(&iir) {
+            *lanes = load(coeff);
+        }
+        let (fir, iir) = (fir_lanes, iir_lanes);
+        // The count is below 64, which the shift has no way to know.
+        let shift = _mm256_and_si256(load(&shift), _mm256_set1_epi64x(63));
+        let mask = load(&mask);
+        let live_half = load_half(&live);
+        let live = _mm256_cvtepi32_epi64(live_half);
+        // An arithmetic shift is a logical one of the value moved up by 2^63,
+        // moved back down by 2^63 shifted as much. The sum of the older
+        // products, which is ready early, carries the move up.
+        let sign = _mm256_set1_epi64x(i64::MIN);
+        let shifted_sign = _mm256_srlv_epi64(sign, shift);
+        // A state in range, moved up by half the range, has no bit at or above
+        // the width of the range.
+        let (bias, bits) = if wide {
+            (1i64 << 31, 32)
+        } else {
+            (1i64 << 23, 24)
+        };
+        let bias = _mm256_set1_epi64x(bias);
+        let bits = _mm_cvtsi32_si128(bits);
+        // The low halves of the four lanes, side by side.
+        let low_halves = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+
+        // The products of every state but the newest, oldest first: each sample
+        // has them ready for the next one, so that all that waits on a sample
+        // is its own two products.
+        let older_products = |window: &[LaneStates]| -> __m256i {
+            let window: &[LaneStates; 8] = window[..8].try_into().expect("eight states");
+            let mut acc = sign;
+
+            for tap in (1..8).rev() {
+                acc = _mm256_add_epi64(acc, _mm256_mul_epi32(fir[tap], load(&window[tap][0])));
+            }
+            for tap in (1..4).rev() {
+                acc = _mm256_add_epi64(acc, _mm256_mul_epi32(iir[tap], load(&window[tap][1])));
+            }
+
+            acc
+        };
+
+        let mut older = older_products(&states[STATE_BASE..]);
+        let mut newest_fir = load(&states[STATE_BASE][0]);
+        let mut newest_iir = load(&states[STATE_BASE][1]);
+        let mut out_of_range = _mm256_setzero_si256();
+
+        for blki in 0..block_size {
+            let state_base = STATE_BASE - blki;
+            let data: &[i32; LANES] = block_data[blki][first..first + LANES]
+                .try_into()
+                .expect("four channels");
+            let row: &mut [i32; LANES] = (&mut rows[blki][first..first + LANES])
+                .try_into()
+                .expect("four channels");
+
+            let acc = _mm256_add_epi64(
+                _mm256_add_epi64(older, _mm256_mul_epi32(fir[0], newest_fir)),
+                _mm256_mul_epi32(iir[0], newest_iir),
+            );
+            let pred = _mm256_sub_epi64(_mm256_srlv_epi64(acc, shift), shifted_sign);
+            let residual = _mm256_and_si256(_mm256_cvtepi32_epi64(load_half(data)), live);
+            let fir_state = _mm256_add_epi64(residual, _mm256_and_si256(pred, mask));
+            let iir_state = _mm256_sub_epi64(fir_state, pred);
+
+            out_of_range = _mm256_or_si256(
+                out_of_range,
+                _mm256_srl_epi64(
+                    _mm256_or_si256(
+                        _mm256_add_epi64(fir_state, bias),
+                        _mm256_add_epi64(iir_state, bias),
+                    ),
+                    bits,
+                ),
+            );
+
+            store(&mut states[state_base - 1][0], fir_state);
+            store(&mut states[state_base - 1][1], iir_state);
+
+            let samples =
+                _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(fir_state, low_halves));
+            store_half(row, _mm_blendv_epi8(load_half(row), samples, live_half));
+
+            older = older_products(&states[state_base - 1..]);
+            newest_fir = fir_state;
+            newest_iir = iir_state;
+        }
+
+        if _mm256_testz_si256(out_of_range, out_of_range) == 0 {
+            return false;
+        }
+
+        for (tap, states) in states[STATE_BASE - block_size..][..8].iter().enumerate() {
+            for channel in chi..chi + filters.len() {
+                coeff_state[0][channel][tap] = states[0][lane_of(channel)] as i32;
+                coeff_state[1][channel][tap] = states[1][lane_of(channel)] as i32;
+            }
+        }
+
+        true
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+// The feature needs Rust 1.89, for these intrinsics.
+#[clippy::msrv = "1.89"]
+mod avx512 {
+    use super::{LaneStates, MAX_LANES, Recorrelator, STATE_BASE};
+    use std::arch::x86_64::*;
+
+    /// How many channels this kernel runs side by side.
+    const LANES: usize = MAX_LANES;
+
+    #[inline(always)]
+    fn load(lanes: &[i64; LANES]) -> __m512i {
+        // SAFETY: an array of eight `i64` is 64 readable bytes.
+        unsafe { _mm512_loadu_si512(lanes.as_ptr().cast()) }
+    }
+
+    #[inline(always)]
+    fn store(lanes: &mut [i64; LANES], value: __m512i) {
+        // SAFETY: an array of eight `i64` is 64 writable bytes.
+        unsafe { _mm512_storeu_si512(lanes.as_mut_ptr().cast(), value) }
+    }
+
+    #[inline(always)]
+    fn load_eight(values: &[i32; 8]) -> __m256i {
+        // SAFETY: an array of eight `i32` is 32 readable bytes.
+        unsafe { _mm256_loadu_si256(values.as_ptr().cast()) }
+    }
+
+    #[inline(always)]
+    fn store_eight(values: &mut [i32; 8], value: __m256i) {
+        // SAFETY: an array of eight `i32` is 32 writable bytes.
+        unsafe { _mm256_storeu_si256(values.as_mut_ptr().cast(), value) }
+    }
+
+    /// Eight rows of eight 32-bit values as their eight columns: the taps of
+    /// eight channels as the channels of eight taps, and back again. The
+    /// states and coefficients of a block come a channel at a time, and the
+    /// lanes take them a tap at a time; through registers, where a vector
+    /// loaded over values just stored one at a time waits for the stores.
+    #[inline]
+    #[target_feature(enable = "avx2,avx512f,avx512vl,avx512dq")]
+    fn transpose(rows: [__m256i; 8]) -> [__m256i; 8] {
+        let pair = |a, b| _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+        let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+        let (p01, p23) = (pair(r0, r1), pair(r2, r3));
+        let (p45, p67) = (pair(r4, r5), pair(r6, r7));
+
+        // Four rows' first four values, a column at a time, then their last four.
+        let lo = _mm512_setr_epi32(0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27);
+        let hi = _mm512_add_epi32(lo, _mm512_set1_epi32(4));
+        let (a_lo, a_hi) = (
+            _mm512_permutex2var_epi32(p01, lo, p23),
+            _mm512_permutex2var_epi32(p01, hi, p23),
+        );
+        let (b_lo, b_hi) = (
+            _mm512_permutex2var_epi32(p45, lo, p67),
+            _mm512_permutex2var_epi32(p45, hi, p67),
+        );
+
+        // Two whole columns a register.
+        let lo = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23);
+        let hi = _mm512_add_epi32(lo, _mm512_set1_epi32(8));
+        let halves = |v| [_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v)];
+        let [c0, c1] = halves(_mm512_permutex2var_epi32(a_lo, lo, b_lo));
+        let [c2, c3] = halves(_mm512_permutex2var_epi32(a_lo, hi, b_lo));
+        let [c4, c5] = halves(_mm512_permutex2var_epi32(a_hi, lo, b_hi));
+        let [c6, c7] = halves(_mm512_permutex2var_epi32(a_hi, hi, b_hi));
+
+        [c0, c1, c2, c3, c4, c5, c6, c7]
+    }
+
+    /// See [`super::avx2::recorrelate_lanes`], for eight channels. The lanes
+    /// that are live are a mask here, the shifts are arithmetic ones, and a
+    /// sample waits less on the one before: of the two products a prediction
+    /// takes of the newest states, the second filter's is taken of the bits
+    /// the mask took off the prediction before, which are known two steps
+    /// before the state is, and the sum is formed in the order its terms are
+    /// ready.
+    #[target_feature(enable = "avx2,avx512f,avx512vl,avx512dq")]
+    pub(super) fn recorrelate_lanes(
+        filters: &[Recorrelator],
+        coeff_state: &mut [[[i32; 8]; 16]; 2],
+        states: &mut [LaneStates; STATE_BASE + 8],
+        block_data: &[[i32; 16]],
+        rows: &mut [[i32; 16]],
+        chi: usize,
+        wide: bool,
+    ) -> bool {
+        let block_size = block_data.len().min(rows.len()).min(STATE_BASE);
+        let first = chi.min(16 - LANES);
+        let lane_of = |channel: usize| channel - first;
+
+        if chi + filters.len() > first + LANES {
+            return false;
+        }
+
+        // The coefficients and the states the block starts with, a tap at a
+        // time, without the lanes that are not live: their coefficients are
+        // zero, so their states stay zero.
+        let zero = _mm256_setzero_si256();
+        let mut fir_rows = [zero; LANES];
+        let mut iir_rows = [zero; LANES];
+        let mut shift = zero;
+        let mut mask = zero;
+        let mut live: __mmask8 = 0;
+
+        for (channel, filter) in (chi..).zip(filters) {
+            let lane = lane_of(channel);
+
+            fir_rows[lane] = load_eight(&filter.fir);
+            // SAFETY: an array of four `i32` is 16 readable bytes.
+            iir_rows[lane] =
+                _mm256_zextsi128_si256(unsafe { _mm_loadu_si128(filter.iir.as_ptr().cast()) });
+            // As a scalar shift takes its count.
+            shift = _mm256_mask_set1_epi32(shift, 1 << lane, filter.shift & 63);
+            // The step size is a four-bit field, so the mask is the same in 32 bits.
+            mask = _mm256_mask_set1_epi32(mask, 1 << lane, filter.mask as i32);
+            live |= 1 << lane;
+        }
+
+        let widen = |column| _mm512_cvtepi32_epi64(column);
+        let fir = transpose(fir_rows).map(widen);
+        let iir_columns = transpose(iir_rows);
+        let iir: [__m512i; 4] = core::array::from_fn(|tap| widen(iir_columns[tap]));
+        let shift = _mm512_cvtepi32_epi64(shift);
+        let mask = _mm512_cvtepi32_epi64(mask);
+
+        for (filter, coeff_state) in coeff_state.iter().enumerate() {
+            let rows: [__m256i; LANES] =
+                core::array::from_fn(|lane| load_eight(&coeff_state[first + lane]));
+
+            for (tap, column) in transpose(rows).into_iter().enumerate() {
+                store(
+                    &mut states[STATE_BASE + tap][filter],
+                    _mm512_maskz_cvtepi32_epi64(live, column),
+                );
+            }
+        }
+
+        // A state in range, moved up by half the range, has no bit at or above
+        // the width of the range.
+        let (bias, bits) = if wide {
+            (1i64 << 31, 32)
+        } else {
+            (1i64 << 23, 24)
+        };
+        let bias = _mm512_set1_epi64(bias);
+        let above_range = _mm512_set1_epi64(-1i64 << bits);
+        // The products of the older states, over a window of states newest
+        // first: taps 2 to 7 of the first filter, 2 and 3 of the second. The
+        // two newest states are kept in registers, and their products taken
+        // apart.
+        let older_products = |window: &[LaneStates]| -> __m512i {
+            let window: &[LaneStates; 8] = window[..8].try_into().expect("eight states");
+            let mut acc = _mm512_setzero_si512();
+
+            for tap in (2..8).rev() {
+                acc = _mm512_add_epi64(acc, _mm512_mul_epi32(fir[tap], load(&window[tap][0])));
+            }
+            for tap in (2..4).rev() {
+                acc = _mm512_add_epi64(acc, _mm512_mul_epi32(iir[tap], load(&window[tap][1])));
+            }
+
+            acc
+        };
+
+        // The prediction of the first sample, from the states the block starts
+        // with: every tap of both filters.
+        let history = &states[STATE_BASE];
+        let mut newest_fir = load(&history[0]);
+        let mut newest_iir = load(&history[1]);
+        let mut pred = _mm512_srav_epi64(
+            _mm512_add_epi64(
+                _mm512_add_epi64(
+                    older_products(&states[STATE_BASE..]),
+                    _mm512_add_epi64(
+                        _mm512_mul_epi32(fir[1], load(&states[STATE_BASE + 1][0])),
+                        _mm512_mul_epi32(iir[1], load(&states[STATE_BASE + 1][1])),
+                    ),
+                ),
+                _mm512_add_epi64(
+                    _mm512_mul_epi32(fir[0], newest_fir),
+                    _mm512_mul_epi32(iir[0], newest_iir),
+                ),
+            ),
+            shift,
+        );
+        let mut out_of_range = _mm512_setzero_si512();
+
+        for blki in 0..block_size {
+            let state_base = STATE_BASE - blki;
+            let data: &[i32; LANES] = block_data[blki][first..first + LANES]
+                .try_into()
+                .expect("eight channels");
+            let row: &mut [i32; LANES] = (&mut rows[blki][first..first + LANES])
+                .try_into()
+                .expect("eight channels");
+
+            // SAFETY: an array of eight `i32` is 32 readable bytes.
+            let residual = _mm512_maskz_cvtepi32_epi64(live, unsafe {
+                _mm256_loadu_si256(data.as_ptr().cast())
+            });
+            // All that the next prediction takes from before this sample: the
+            // products of the states but the two newest, and the second
+            // filter's first product's share of the residual, that filter's
+            // newest state being the residual less a part of the prediction.
+            // None of it waits on the prediction.
+            let older = _mm512_add_epi64(
+                older_products(&states[state_base - 1..]),
+                _mm512_mul_epi32(iir[0], residual),
+            );
+            let newest = _mm512_add_epi64(
+                _mm512_mul_epi32(fir[1], newest_fir),
+                _mm512_mul_epi32(iir[1], newest_iir),
+            );
+
+            // The bits the mask keeps go to the first filter's state, those it
+            // takes off come off the second's: the latter are below 2^15, the
+            // step size being a four-bit field, so their product is exact in
+            // 32 bits, and ready before the first state's product is.
+            let kept = _mm512_and_si512(pred, mask);
+            let dropped = _mm512_andnot_si512(mask, pred);
+            let fir_state = _mm512_add_epi64(residual, kept);
+            let iir_state = _mm512_sub_epi64(residual, dropped);
+            let fir_product = _mm512_mul_epi32(fir[0], fir_state);
+            let iir_product = _mm512_mul_epi32(iir[0], dropped);
+
+            // The three or-ed together: 0xFE is the truth table of `a | b | c`.
+            out_of_range = _mm512_ternarylogic_epi64::<0xFE>(
+                out_of_range,
+                _mm512_add_epi64(fir_state, bias),
+                _mm512_add_epi64(iir_state, bias),
+            );
+
+            store(&mut states[state_base - 1][0], fir_state);
+            store(&mut states[state_base - 1][1], iir_state);
+
+            // SAFETY: an array of eight `i32` is 32 writable bytes, of which the
+            // mask selects.
+            unsafe {
+                _mm256_mask_storeu_epi32(row.as_mut_ptr(), live, _mm512_cvtepi64_epi32(fir_state));
+            }
+
+            // The sum, in the order the terms are ready: the compiler is free
+            // to reassociate a sum, and puts the term that waits on the
+            // prediction first, where every other term then waits on it.
+            let acc: __m512i;
+            // SAFETY: three register-to-register additions, with no memory or
+            // flags touched.
+            unsafe {
+                std::arch::asm!(
+                    "vpaddq {acc}, {newest}, {older}",
+                    "vpsubq {acc}, {acc}, {iir_product}",
+                    "vpaddq {acc}, {acc}, {fir_product}",
+                    newest = in(zmm_reg) newest,
+                    older = in(zmm_reg) older,
+                    iir_product = in(zmm_reg) iir_product,
+                    fir_product = in(zmm_reg) fir_product,
+                    acc = out(zmm_reg) acc,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            pred = _mm512_srav_epi64(acc, shift);
+            newest_fir = fir_state;
+            newest_iir = iir_state;
+        }
+
+        if _mm512_test_epi64_mask(out_of_range, above_range) != 0 {
+            return false;
+        }
+
+        for (filter, coeff_state) in coeff_state.iter_mut().enumerate() {
+            let columns: [__m256i; 8] = core::array::from_fn(|tap| {
+                _mm512_cvtepi64_epi32(load(&states[STATE_BASE - block_size + tap][filter]))
+            });
+            let rows = transpose(columns);
+
+            for channel in chi..chi + filters.len() {
+                store_eight(&mut coeff_state[channel], rows[lane_of(channel)]);
+            }
+        }
+
+        true
+    }
+
+    /// See [`super::remap_rows`]: `channels` is 16 at most, every place in
+    /// `ch_assign` below 16 and every shift below 32 either way.
+    ///
+    /// One row to a register. The check is folded from the channels in coded
+    /// order, before they are moved, and where two channels have one place the
+    /// later one is kept, as the loop that writes them in turn keeps it.
+    #[target_feature(enable = "avx2,avx512f,avx512vl,avx512dq")]
+    pub(super) fn remap_rows(
+        rows: &[[i32; 16]],
+        output_rows: &mut [[i32; 16]],
+        channels: usize,
+        ch_assign: &[usize; 16],
+        output_shift: &[i8; 16],
+    ) -> (i32, u32) {
+        let mut order = [0i32; 16];
+        let mut places = 0u16;
+        for (chi, &place) in ch_assign[..channels].iter().enumerate() {
+            order[place] = chi as i32;
+            places |= 1 << place;
+        }
+        let coded = ((1u32 << channels) - 1) as u16;
+        let left = output_shift.map(|shift| i32::from(shift).max(0));
+        let right = output_shift.map(|shift| (-i32::from(shift)).max(0));
+
+        // SAFETY: every load and store is of an array of sixteen `i32`, which
+        // is the 64 bytes of a register.
+        unsafe {
+            let order = _mm512_loadu_si512(order.as_ptr().cast());
+            let left = _mm512_loadu_si512(left.as_ptr().cast());
+            let right = _mm512_loadu_si512(right.as_ptr().cast());
+            let mut check = _mm512_setzero_si512();
+            let mut bits = _mm512_setzero_si512();
+
+            for (row, output_row) in rows.iter().zip(output_rows) {
+                let row = _mm512_maskz_loadu_epi32(coded, row.as_ptr());
+                let row = _mm512_srav_epi32(_mm512_sllv_epi32(row, left), right);
+
+                _mm512_mask_storeu_epi32(
+                    output_row.as_mut_ptr(),
+                    places,
+                    _mm512_permutexvar_epi32(order, row),
+                );
+                check = _mm512_xor_si512(check, row);
+                bits = _mm512_or_si512(bits, _mm512_xor_si512(row, _mm512_srai_epi32::<31>(row)));
+            }
+
+            let mut by_channel = [0i32; 16];
+            _mm512_storeu_si512(by_channel.as_mut_ptr().cast(), check);
+            let check = by_channel
+                .into_iter()
+                .enumerate()
+                .fold(0, |check, (chi, sum)| {
+                    check ^ ((sum & 0xFFFFFF) << (chi & 7))
+                });
+
+            (check, _mm512_reduce_or_epi32(bits) as u32)
+        }
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+/// The output channels of a block's rows, each shifted and put in its place, a
+/// row at a time, and what the channel-at-a-time loop gathers from them: the
+/// lossless check and the bits in use. `None` where this processor, these
+/// shifts or these few channels leave it to that loop.
+fn remap_rows(
+    kernel: Kernel,
+    rows: &[[i32; 16]],
+    output_rows: &mut [[i32; 16]],
+    channels: usize,
+    ch_assign: &[usize; 16],
+    output_shift: &[i8; 16],
+) -> Option<(i32, u32)> {
+    if kernel != Kernel::Avx512
+        || !(6..=16).contains(&channels)
+        || output_shift[..channels]
+            .iter()
+            .any(|shift| shift.unsigned_abs() >= 32)
+        || ch_assign[..channels].iter().any(|&place| place >= 16)
+    {
+        return None;
+    }
+
+    // SAFETY: a decoder's kernel is never wider than the processor has, and
+    // this one has all the function requires.
+    Some(unsafe { avx512::remap_rows(rows, output_rows, channels, ch_assign, output_shift) })
+}
+
 /// Sum of the products of `a` with the first `N` values of `b`, in 64 bits. A
 /// length known at compile time unrolls into straight multiply-adds, where a
 /// run-time one pays a loop, or a vector loop's set-up, for a handful of terms.
@@ -1183,6 +2036,21 @@ impl MatrixTerms {
         terms
     }
 
+    /// The coefficients in the places of their channels, zero for the channels
+    /// the matrix does not read, and whether it reads any of the upper eight.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    fn by_channel(&self) -> ([i32; 16], bool) {
+        let mut coeff = [0; 16];
+        let mut upper = false;
+
+        for (&channel, &term) in self.channel[..self.count].iter().zip(&self.coeff) {
+            coeff[(channel & 15) as usize] = term;
+            upper |= channel >= 8;
+        }
+
+        (coeff, upper)
+    }
+
     /// Whether the matrix changes over the access unit.
     fn has_delta(&self) -> bool {
         self.delta[..self.count].iter().any(|&delta| delta != 0)
@@ -1231,9 +2099,78 @@ impl<'a> Dither<'a> {
     }
 }
 
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+/// The fewest products for which a matrix is taken a whole row at a time: the
+/// row's eight or sixteen channels cost the two or four multiplications that
+/// as many products cost one at a time, and their sum a few steps more.
+const WHOLE_ROW_TERMS: usize = 5;
+
+/// What says which kernel a decoder runs: nothing at all without the kernels.
+#[cfg(feature = "simd")]
+type KernelChoice = Kernel;
+#[cfg(not(feature = "simd"))]
+type KernelChoice = ();
+
 /// [`apply_matrix`] for a matrix that holds still over the access unit: its
 /// products, and its dither where it has one.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(all(feature = "simd", target_arch = "x86_64")),
+    allow(unused_variables)
+)]
 fn apply_steady_matrix(
+    kernel: KernelChoice,
+    terms: &MatrixTerms,
+    rows: &mut [[i32; 16]],
+    bypassed_lsb: &[[u8; 16]],
+    pmi: usize,
+    dest: usize,
+    mask: i32,
+    dither: Option<Dither<'_>>,
+) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if terms.count >= WHOLE_ROW_TERMS && kernel != Kernel::Scalar {
+        let (coeff, upper) = terms.by_channel();
+
+        // SAFETY: a decoder's kernel is never wider than the processor has, and
+        // any but the scalar one has AVX2, which is all the function requires.
+        unsafe {
+            match (dither, upper) {
+                (Some(dither), false) => avx2::apply_matrix::<false>(
+                    &coeff,
+                    rows,
+                    bypassed_lsb,
+                    pmi,
+                    dest,
+                    mask,
+                    |blki| dither.at(blki),
+                ),
+                (Some(dither), true) => avx2::apply_matrix::<true>(
+                    &coeff,
+                    rows,
+                    bypassed_lsb,
+                    pmi,
+                    dest,
+                    mask,
+                    |blki| dither.at(blki),
+                ),
+                (None, false) => {
+                    avx2::apply_matrix::<false>(&coeff, rows, bypassed_lsb, pmi, dest, mask, |_| 0)
+                }
+                (None, true) => {
+                    avx2::apply_matrix::<true>(&coeff, rows, bypassed_lsb, pmi, dest, mask, |_| 0)
+                }
+            }
+        }
+
+        return;
+    }
+
+    apply_steady_matrix_by_term(terms, rows, bypassed_lsb, pmi, dest, mask, dither);
+}
+
+/// [`apply_steady_matrix`] one product at a time.
+fn apply_steady_matrix_by_term(
     terms: &MatrixTerms,
     rows: &mut [[i32; 16]],
     bypassed_lsb: &[[u8; 16]],
@@ -1332,6 +2269,152 @@ mod tests {
         assert!(d.state.tolerant_residuals);
     }
 
+    /// Rows remapped whole leave the output, the lossless check and the bits in
+    /// use that a channel at a time leaves, where two channels share a place too,
+    /// and leave the places no channel has as they were.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn whole_rows_remap_as_a_channel_at_a_time() {
+        let mut seed = 0x9ab3_cfed_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let rows: Vec<[i32; 16]> = (0..160)
+            .map(|_| core::array::from_fn(|_| (random() as i32) << 8 >> 8))
+            .collect();
+        let mut whole = 0;
+
+        for channels in 1..=16 {
+            for length in [1, 8, 32, 40, 80, 160] {
+                for shared in [false, true] {
+                    let shifts: [i8; 16] = core::array::from_fn(|_| (random() % 63) as i8 - 31);
+                    let places: [usize; 16] = core::array::from_fn(|chi| {
+                        if shared {
+                            (random() % 9) as usize
+                        } else {
+                            15 - chi
+                        }
+                    });
+
+                    let mut expected = vec![[0x1234; 16]; length];
+                    let (mut check, mut bits) = (0, 0u32);
+                    for chi in 0..channels {
+                        for (row, output_row) in rows.iter().zip(expected.iter_mut()) {
+                            let output = if shifts[chi] < 0 {
+                                row[chi] >> -shifts[chi]
+                            } else {
+                                row[chi] << shifts[chi]
+                            };
+
+                            output_row[places[chi]] = output;
+                            check ^= (output & 0xFFFFFF) << (chi & 7);
+                            bits |= (output ^ (output >> 31)) as u32;
+                        }
+                    }
+
+                    let mut actual = vec![[0x1234; 16]; length];
+                    let Some(gathered) = remap_rows(
+                        Kernel::available(),
+                        &rows[..length],
+                        &mut actual,
+                        channels,
+                        &places,
+                        &shifts,
+                    ) else {
+                        assert!(Kernel::available() != Kernel::Avx512 || channels < 6);
+                        continue;
+                    };
+
+                    assert_eq!(gathered, (check, bits), "{channels} {length} {shared}");
+                    assert_eq!(actual, expected, "{channels} {length} {shared}");
+                    whole += 1;
+                }
+            }
+        }
+
+        assert!(Kernel::available() != Kernel::Avx512 || whole == 11 * 6 * 2);
+        assert!(
+            remap_rows(
+                Kernel::Avx2,
+                &rows,
+                &mut rows.clone(),
+                8,
+                &[0; 16],
+                &[0; 16]
+            )
+            .is_none()
+        );
+    }
+
+    /// A matrix taken a whole row at a time leaves the rows that one product at
+    /// a time leaves, whichever channels it reads, with and without dither.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn whole_rows_match_one_product_at_a_time() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |bits: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as i64 >> (64 - bits)) as i32
+        };
+        let table: Vec<i32> = (0..64).map(|_| random(8)).collect();
+        let (mut whole, mut upper) = (0, 0);
+
+        for round in 0..2000usize {
+            // Of all sixteen channels, or of the lower eight alone.
+            let channels = if round % 3 == 0 { 8 } else { 16 };
+            let mut coeff = [0; 16];
+            for coeff in &mut coeff[..channels] {
+                if random(2) != 0 {
+                    *coeff = random(16);
+                }
+            }
+            let terms = MatrixTerms::new(&coeff, &[]);
+            whole += (terms.count >= WHOLE_ROW_TERMS) as usize;
+            upper += (terms.count >= WHOLE_ROW_TERMS && channels == 16) as usize;
+
+            let block_size = 8 + round % 153;
+            let rows: Vec<[i32; 16]> = (0..block_size)
+                .map(|_| core::array::from_fn(|_| random(24)))
+                .collect();
+            let bypassed_lsb: Vec<[u8; 16]> = (0..block_size)
+                .map(|_| core::array::from_fn(|_| (random(2) & 1) as u8))
+                .collect();
+            let (pmi, dest) = (round % 16, random(5) as usize & 15);
+            let mask = !((1 << (round % 3)) - 1);
+            let dither = Dither::new(&table, 63, 1 + round % 5, round % 40, (round % 4) as u8);
+
+            let mut expected = rows.clone();
+            apply_steady_matrix_by_term(
+                &terms,
+                &mut expected,
+                &bypassed_lsb,
+                pmi,
+                dest,
+                mask,
+                dither,
+            );
+            let mut actual = rows;
+            apply_steady_matrix(
+                Kernel::available(),
+                &terms,
+                &mut actual,
+                &bypassed_lsb,
+                pmi,
+                dest,
+                mask,
+                dither,
+            );
+
+            assert_eq!(actual, expected, "round {round}");
+        }
+
+        // Both kinds of rows were taken whole, where the processor can.
+        assert!(whole > 500 && upper > 500 && whole - upper > 100);
+    }
+
     /// Filters run at their orders leave the rows and the states that they leave
     /// at full length, and report the same state out of its range.
     #[test]
@@ -1395,6 +2478,129 @@ mod tests {
             in_range > 100 && out_of_range > 10,
             "{in_range} {out_of_range}"
         );
+    }
+
+    /// The lanes leave the rows and the filter states that one channel at a time
+    /// leaves, and refuse the blocks in which a state leaves its range: every
+    /// kernel the processor has, not only the widest.
+    #[cfg(feature = "simd")]
+    #[test]
+    fn lanes_match_one_channel_at_a_time() {
+        let widest = Kernel::available();
+        let kernels = [Kernel::Avx2, Kernel::Avx512];
+
+        for kernel in kernels.into_iter().filter(|&kernel| kernel <= widest) {
+            lanes_match_one_channel_at_a_time_with(kernel);
+        }
+    }
+
+    #[cfg(feature = "simd")]
+    fn lanes_match_one_channel_at_a_time_with(kernel: Kernel) {
+        let lanes = kernel.lanes();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |bits: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as i64 >> (64 - bits)) as i32
+        };
+        let mut states = Box::new(LaneStateBuffer([[[0; MAX_LANES]; 2]; STATE_BASE + 8]));
+        let (mut in_range, mut out_of_range) = (0, 0);
+
+        for round in 0..400usize {
+            let wide = round % 5 == 0;
+            let channels = 1 + round % lanes;
+            let chi = [0, 3, 16 - lanes, 16 - channels][round / lanes % 4];
+            let block_size = 8 + (random(16) as usize & 0xFFFF) % 153;
+            // Mostly residuals a stable filter keeps in range, sometimes not.
+            let residual_bits = if round % 7 == 0 { 24 } else { 16 };
+
+            // Filters of every length, one at a time at their orders and side by
+            // side at full length.
+            let filters: Vec<Recorrelator> = (0..channels)
+                .map(|_| {
+                    let orders = ((random(5) & 15) as usize % 9, (random(4) & 7) as usize % 5);
+
+                    Recorrelator {
+                        fir: core::array::from_fn(
+                            |tap| {
+                                if tap < orders.0 { random(11) } else { 0 }
+                            },
+                        ),
+                        iir: core::array::from_fn(
+                            |tap| {
+                                if tap < orders.1 { random(10) } else { 0 }
+                            },
+                        ),
+                        orders,
+                        allow_extra_bit: false,
+                        shift: 8 + (random(4) & 7),
+                        mask: !((1 << (random(3) & 3)) - 1),
+                    }
+                })
+                .collect();
+            let block_data: Vec<[i32; 16]> = (0..block_size)
+                .map(|_| core::array::from_fn(|_| random(residual_bits)))
+                .collect();
+            let coeff_state: [[[i32; 8]; 16]; 2] = core::array::from_fn(|_| {
+                core::array::from_fn(|_| core::array::from_fn(|_| random(20)))
+            });
+
+            let mut one_state = coeff_state;
+            let mut one_rows = vec![[0x5a5a5a5a; 16]; block_size];
+            let one_at_a_time = filters.iter().zip(chi..).all(|(filter, chi)| {
+                let [fir, iir] = &mut one_state.each_mut().map(|state| &mut state[chi]);
+
+                recorrelate(filter, [fir, iir], &block_data, &mut one_rows, chi, wide).is_ok()
+            });
+
+            let mut lane_state = coeff_state;
+            let mut lane_rows = vec![[0x5a5a5a5a; 16]; block_size];
+            let side_by_side = recorrelate_lanes(
+                kernel,
+                &filters,
+                &mut lane_state,
+                &mut states.0,
+                &block_data,
+                &mut lane_rows,
+                chi,
+                wide,
+            );
+
+            assert_eq!(side_by_side, one_at_a_time, "{kernel:?} round {round}");
+            if side_by_side {
+                assert_eq!(lane_rows, one_rows, "{kernel:?} round {round}");
+                assert_eq!(lane_state, one_state, "{kernel:?} round {round}");
+                in_range += 1;
+            } else {
+                out_of_range += 1;
+            }
+        }
+
+        assert!(
+            in_range > 100 && out_of_range > 10,
+            "{kernel:?}: {in_range} {out_of_range}"
+        );
+    }
+
+    /// The rows of a block are taken from buffers of 160, so a block that reaches past
+    /// the end of its access unit is refused rather than indexed, in a release build too.
+    #[cfg(feature = "simd")]
+    #[test]
+    fn a_block_past_the_end_of_the_access_unit_is_refused() {
+        for (decoded_sample_len, block_size) in [(0, 48), (8, 40), (0, 161), (40, 8)] {
+            let mut state = DecoderState {
+                samples_per_au: 40,
+                ..Default::default()
+            };
+            state.substream_state[0].block_size = block_size;
+            state.substream_state[0].decoded_sample_len = decoded_sample_len;
+
+            assert!(
+                state.decode_multi(&Block::default()).is_err(),
+                "{decoded_sample_len} + {block_size}"
+            );
+        }
     }
 
     #[test]

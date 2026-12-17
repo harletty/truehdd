@@ -20,6 +20,10 @@ crate-type = ["lib"]
 perf = []
 # Evolution frame protection checking, with ExtraData::verify_evo_protection
 evo-protection = ["dep:hmac", "dep:sha2"]
+# AVX2 and AVX-512 kernels for the prediction filters and the matrices on x86-64,
+# chosen at run time, with the same output. Off by default: it brings `unsafe`
+# into the crate and needs Rust 1.89, where the crate without it needs 1.88
+simd = []
 
 [dependencies]
 anyhow = "1.0.104"

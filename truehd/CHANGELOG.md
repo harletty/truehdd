@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `Parser::set_tolerant_residuals` and `Decoder::set_tolerant_residuals` let a player read a single-substream mono or stereo stream whose uncoded residuals take 25 bits, or whose first filter is one null tap with a `coeff_q` of 0. Both are off by default and do nothing below the `Error` fail level; set both, and `Parser::used_tolerant_residuals` says whether the stream needed it. The samples decoded still have to fit 24 bits and pass the lossless check
+- The `simd` feature, off by default, runs the prediction filters four channels at a time with AVX2 and eight with AVX-512, applies a lossless matrix of five coefficients or more a row at a time with AVX2, and puts the output channels of six or more in their places a row at a time with AVX-512, on the x86-64 processors that have them, found at run time. `Decoder::kernel` says which a decoder runs and `Decoder::limit_kernel` holds it to a narrower one. The output is unchanged. The feature brings `unsafe` into the crate and needs Rust 1.89; without it the crate is as it was, and needs 1.88
 
 ### Changed
 - Parsing reads an uncoded residual of 23 or 24 bits through the word it carries from one sample to the next, as it does a shorter one, instead of through the general reader. The output is unchanged
