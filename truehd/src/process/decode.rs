@@ -711,11 +711,22 @@ impl DecoderState {
                     let from_rows = &from.rematrix_buffer[block_rows.clone()];
                     let to_rows = &mut self.rematrix_buffer[block_rows.clone()];
 
-                    // A channel at a time: a substream brings a few channels of the
-                    // row, and a copy of that run is a call for a handful of bytes.
-                    for chi in from.min_chan..=from.max_chan {
-                        for (to, from) in to_rows.iter_mut().zip(from_rows) {
-                            to[chi] = from[chi];
+                    // A substream brings a few channels of the row. A run of a length
+                    // known here is moved in place a row at a time; a copy of any other
+                    // would be a call for a handful of bytes, so it goes a channel at
+                    // a time.
+                    let start = from.min_chan;
+                    match (from.max_chan + 1).saturating_sub(start) {
+                        2 => copy_run::<2>(to_rows, from_rows, start),
+                        4 => copy_run::<4>(to_rows, from_rows, start),
+                        6 => copy_run::<6>(to_rows, from_rows, start),
+                        8 => copy_run::<8>(to_rows, from_rows, start),
+                        _ => {
+                            for chi in start..=from.max_chan {
+                                for (to, from) in to_rows.iter_mut().zip(from_rows) {
+                                    to[chi] = from[chi];
+                                }
+                            }
                         }
                     }
                 }
@@ -989,6 +1000,14 @@ fn noise_31ea(dither_seed: &mut u32, dither_shift: u32) -> [i32; 2] {
     *dither_seed = (seed_shr7 ^ (seed_shr7 << 5) ^ (*dither_seed << 16)) & 0x7FFFFF;
 
     noise
+}
+
+/// Copies the `N` channels from `start` of every row.
+#[inline(always)]
+fn copy_run<const N: usize>(to: &mut [[i32; 16]], from: &[[i32; 16]], start: usize) {
+    for (to, from) in to.iter_mut().zip(from) {
+        to[start..start + N].copy_from_slice(&from[start..start + N]);
+    }
 }
 
 /// One channel's prediction filters, as a block runs them.
